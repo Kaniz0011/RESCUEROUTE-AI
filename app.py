@@ -10,6 +10,8 @@ import requests
 import streamlit as st
 import folium
 import plotly.express as px
+import plotly.graph_objects as go
+from folium.plugins import HeatMap
 from streamlit_folium import st_folium
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
@@ -254,7 +256,8 @@ def make_map(df, city, center=None, zoom=12, route_coords=None):
             [row["latitude"], row["longitude"]],
             radius=SEVERITY_RADIUS.get(row["severity"], 8),
             color=colour, fill=True, fill_color=colour, fill_opacity=0.85,
-            tooltip=f"#{row['id']} {row['incident_type']} | {row['severity']}",
+            tooltip=(f"<b>{row['incident_type']}</b> ({row['severity']}, {row['status']})<br>"
+                     f"{html.escape(row['description'] or '')}"),
             popup=folium.Popup(
                 f"<b>{row['incident_type']}</b><br>{html.escape(row['description'] or '')}<br>"
                 f"Severity: {row['severity']}<br>Status: {row['status']}", max_width=260),
@@ -300,17 +303,142 @@ def count_nearby(coords, incidents):
         for _, i in incidents.iterrows())
 
 
+# ------------------------ DASHBOARD ---------------------------
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_forecast(lat, lon):
+    r = requests.get("https://api.open-meteo.com/v1/forecast", params={
+        "latitude": lat, "longitude": lon, "timezone": "Asia/Karachi",
+        "hourly": "temperature_2m,precipitation_probability",
+        "daily": "temperature_2m_max,temperature_2m_min",
+        "forecast_days": 7}, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def risk_gauge(model, rain, reports):
+    """0-100 index from the teaching model. Historical rate and road type are assumed."""
+    now = datetime.now()
+    row = pd.DataFrame([{"rainfall_mm": rain, "nearby_reports": min(reports, 8),
+                         "historical_incident_rate": 2.0, "hour": now.hour,
+                         "road_type_code": 2}])
+    probs = model.predict_proba(row)[0]
+    value = 100 * (0.5 * probs[1] + probs[2])
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number", value=round(value), title={"text": "Demo risk index"},
+        gauge={"axis": {"range": [0, 100]}, "bar": {"color": "#0f172a"},
+               "steps": [{"range": [0, 35], "color": "#bbf7d0"},
+                         {"range": [35, 70], "color": "#fde68a"},
+                         {"range": [70, 100], "color": "#fecaca"}]}))
+    fig.update_layout(height=300, margin=dict(l=30, r=30, t=60, b=10))
+    return fig
+
+
+def dashboard(city, model, incidents, active):
+    st.subheader(f"{city} command dashboard")
+    weather = get_weather(city)
+    k = st.columns(4)
+    k[0].metric("Temperature", f"{weather['temperature_2m']:.1f} °C" if weather else "Unavailable")
+    k[1].metric("Active incidents", len(active))
+    k[2].metric("Critical", int((active["severity"] == "Critical").sum()) if len(active) else 0)
+    resolved = int((incidents["status"] == "Resolved").sum()) if len(incidents) else 0
+    k[3].metric("Resolved", f"{resolved / max(len(incidents), 1):.0%}")
+
+    left, right = st.columns(2)
+    rain = weather["precipitation"] if weather else 0.0
+    left.plotly_chart(risk_gauge(model, rain, len(active)), use_container_width=True)
+    if not weather:
+        left.caption("Weather unavailable: rainfall is treated as zero.")
+    if len(active):
+        fig = px.pie(active, names="incident_type", color="incident_type", hole=0.55,
+                     color_discrete_map={k: v[0] for k, v in TYPE_STYLES.items()},
+                     title="Active incidents by type")
+        fig.update_layout(height=300)
+        right.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("#### What is happening in " + city)
+    if st.toggle("Show density heatmap instead", key="heat_on"):
+        st.caption("Heatmap colours show how crowded reports are (blue = low, red = high), not their type.")
+        m = folium.Map(location=CITIES[city], zoom_start=13, tiles="OpenStreetMap")
+        if len(active):
+            HeatMap(active[["latitude", "longitude"]].values.tolist(), radius=35, blur=25).add_to(m)
+        st_folium(m, key=f"heat_{city}", height=420, use_container_width=True, returned_objects=[])
+    else:
+        show_legend()
+        st.caption("Point at a circle for a summary, or click it for full details.")
+        st_folium(make_map(incidents, city, zoom=13), key=f"dash_{city}", height=420,
+                  use_container_width=True, returned_objects=[])
+
+    try:
+        data = fetch_forecast(*CITIES[city])
+        hourly = pd.DataFrame(data["hourly"]).head(48)
+        daily = pd.DataFrame(data["daily"]).rename(columns={
+            "temperature_2m_max": "High", "temperature_2m_min": "Low"})
+        a, b = st.columns(2)
+        a.plotly_chart(px.area(hourly, x="time", y="precipitation_probability",
+                               title="Rain chance, today and tomorrow (%)"), use_container_width=True)
+        b.plotly_chart(px.line(daily, x="time", y=["High", "Low"], markers=True,
+                               title="7-day temperature (°C)"), use_container_width=True)
+    except Exception:
+        st.warning("Forecast is unavailable right now.")
+
+
+def pakistan_view():
+    st.subheader("Pakistan city view")
+    try:
+        temps = all_city_temperatures()
+    except Exception as e:
+        st.error(f"Could not load city temperatures: {e}")
+        return
+    hot, cold = temps.iloc[0], temps.iloc[-1]
+    a, b, c = st.columns(3)
+    a.metric(f"Warmest: {hot['City']}", f"{hot['Temperature (°C)']:.1f} °C")
+    b.metric(f"Coldest: {cold['City']}", f"{cold['Temperature (°C)']:.1f} °C")
+    c.metric("National city average", f"{temps['Temperature (°C)'].mean():.1f} °C")
+    m = folium.Map(location=(30.4, 69.4), zoom_start=5)
+    for _, row in temps.iterrows():
+        t = row["Temperature (°C)"]
+        colour = "#2563eb" if t < 10 else "#16a34a" if t < 22 else "#f59e0b" if t < 32 else "#dc2626"
+        folium.CircleMarker(CITIES[row["City"]], radius=10, color=colour, fill=True,
+                            fill_opacity=0.9, tooltip=f"{row['City']}: {t:.1f} °C").add_to(m)
+    st.caption("Blue below 10 °C, green 10 to 22, orange 22 to 32, red 32 and above.")
+    st_folium(m, key="pakistan", height=500, use_container_width=True, returned_objects=[])
+    fig = px.bar(temps, x="City", y="Temperature (°C)", color="Temperature (°C)",
+                 color_continuous_scale="RdYlBu_r")
+    st.plotly_chart(fig, use_container_width=True)
+
+
 # --------------------------- APP ------------------------------
 
 init_db()
 model, model_accuracy = train_risk_model()
 
+def blank():
+    pass
+
+
+def nav_page(title, slug, icon, default=False):
+    return st.Page(blank, title=title, url_path=slug, icon=icon, default=default)
+
+
+current = st.navigation({
+    "Monitor": [nav_page("Dashboard", "dashboard", "📊", True),
+                nav_page("Pakistan View", "pakistan", "🇵🇰"),
+                nav_page("Overview", "overview", "🏙️"),
+                nav_page("Live Incident Map", "map", "🗺️"),
+                nav_page("Analytics", "analytics", "📈")],
+    "Respond": [nav_page("Report Incident", "report", "📝"),
+                nav_page("Route Intelligence", "routes", "🚑"),
+                nav_page("Incident Control", "control", "🛠️")],
+    "More": [nav_page("AI Risk Prediction", "risk", "🤖"),
+             nav_page("About", "about", "ℹ️")],
+})
+current.run()
+page = current.title
+
 with st.sidebar:
     st.markdown("## 🚨 RescueRoute AI")
     city = st.selectbox("Select city", list(CITIES))
-    page = st.radio("Navigation", [
-        "Overview", "Live Incident Map", "Report Incident", "Route Intelligence",
-        "AI Risk Prediction", "Incident Control", "Analytics", "About"])
     st.divider()
     st.caption("Academic decision-support prototype")
 
@@ -326,7 +454,13 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-if page == "Overview":
+if page == "Dashboard":
+    dashboard(city, model, incidents, active)
+
+elif page == "Pakistan View":
+    pakistan_view()
+
+elif page == "Overview":
     st.subheader(f"{city} overview")
     weather = get_weather(city)
     if weather:
